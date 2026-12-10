@@ -17,7 +17,7 @@
           "domain": { "type": "string", "maxLength": 2048 },
           "productCategory": { "type": "string", "maxLength": 80 },
           "lockfileName": { "type": "string", "maxLength": 64 },
-          "lockfileContent": { "type": "string", "maxLength": 500000 }
+          "lockfileContent": { "type": "string", "maxLength": 150000 }
         }
       },
       "prefill": [
