@@ -1,0 +1,69 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "required": [
+      "productName",
+      "domain",
+      "billed",
+      "craTier",
+      "readinessScore",
+      "grade",
+      "lockfileFormat",
+      "componentCount",
+      "osvCheckedCount",
+      "osvStatus",
+      "totalVulns",
+      "criticalVulns",
+      "securityTxtValid",
+      "securityTxtScore",
+      "gaps",
+      "coverageNote",
+      "auditedAt"
+    ],
+    "properties": {
+      "productName": { "type": "string", "title": "Product Name" },
+      "domain": { "type": ["string", "null"], "title": "Domain" },
+      "billed": { "type": "boolean", "title": "PPE Event Billed" },
+      "craTier": { "type": "string", "title": "EU CRA Classification Tier" },
+      "readinessScore": { "type": "integer", "title": "CRA Readiness Score (0-100)" },
+      "grade": { "type": "string", "title": "Grade (A-F)" },
+      "lockfileFormat": { "type": "string", "title": "Detected Lockfile Format" },
+      "componentCount": { "type": "integer", "title": "Parsed Components" },
+      "osvCheckedCount": { "type": "integer", "title": "OSV Queries Checked" },
+      "osvStatus": { "type": "string", "title": "OSV Lookup Status (ok/failed/skipped)" },
+      "totalVulns": { "type": "integer", "title": "OSV CVEs Detected" },
+      "criticalVulns": { "type": "integer", "title": "Critical CVEs (Art. 14 Review)" },
+      "securityTxtValid": { "type": "boolean", "title": "RFC 9116 security.txt Valid" },
+      "securityTxtScore": { "type": "integer", "title": "CVD Security.txt Score" },
+      "sbomKey": { "type": ["string", "null"], "title": "KV Store CycloneDX 1.6 BOM Key" },
+      "sbomSerialNumber": { "type": ["string", "null"], "title": "CycloneDX 1.6 Serial" },
+      "gaps": { "type": "array", "title": "Compliance Preparation Gaps", "items": { "type": "string" } },
+      "coverageNote": { "type": "string", "title": "Scope Disclosure" },
+      "error": { "type": ["string", "null"], "title": "Error" },
+      "auditedAt": { "type": "string", "title": "UTC Timestamp" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "EU CRA SBOM & security.txt Audit Signals",
+      "transformation": {
+        "fields": ["productName", "domain", "billed", "craTier", "readinessScore", "grade", "componentCount", "osvStatus", "totalVulns", "criticalVulns", "securityTxtValid", "sbomKey", "gaps"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "productName": { "label": "Product", "format": "text" },
+          "domain": { "label": "Domain", "format": "text" },
+          "billed": { "label": "Billed?", "format": "boolean" },
+          "craTier": { "label": "CRA Tier", "format": "text" },
+          "readinessScore": { "label": "Score", "format": "number" },
+          "componentCount": { "label": "Components", "format": "number" },
+          "osvStatus": { "label": "OSV", "format": "text" },
+          "totalVulns": { "label": "CVEs", "format": "number" },
+          "securityTxtValid": { "label": "RFC 9116", "format": "boolean" }
+        }
+      }
+    }
+  }
+}
