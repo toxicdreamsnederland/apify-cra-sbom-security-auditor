@@ -176,14 +176,39 @@ export function classifyCraTier(category = 'saas') {
   return 'Default Digital Product';
 }
 
-function inferCriticality(detail) {
+export function inferCriticality(detail) {
   const dbSev = String(detail?.database_specific?.severity || '').toUpperCase();
   if (dbSev === 'CRITICAL') return 'critical';
   if (dbSev === 'HIGH') return 'high';
+  if (dbSev === 'LOW') return 'low';
+  if (dbSev === 'MODERATE' || dbSev === 'MEDIUM') return 'moderate';
   const scoreStr = String(detail?.severity?.[0]?.score || '');
   const numericM = scoreStr.match(/^\d+(?:\.\d+)?$/);
-  if (numericM && Number(numericM[0]) >= 9.0) return 'critical';
+  if (numericM) {
+    const sc = Number(numericM[0]);
+    if (sc >= 9.0) return 'critical';
+    if (sc >= 7.0) return 'high';
+    if (sc >= 4.0) return 'moderate';
+    return 'low';
+  }
   return 'moderate';
+}
+
+async function fetchJsonCapped(url, init, maxBytes, timeoutMs) {
+  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(Math.max(500, timeoutMs)) });
+  if (!res.ok) throw new Error(`OSV_HTTP_${res.status}`);
+  const cl = Number(res.headers.get('content-length') || 0);
+  if (cl > maxBytes) throw new Error('OSV_TOO_LARGE');
+  const chunks = [];
+  let total = 0;
+  if (res.body) {
+    for await (const chunk of res.body) {
+      total += chunk.byteLength;
+      if (total > maxBytes) throw new Error('OSV_TOO_LARGE');
+      chunks.push(chunk);
+    }
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
 export async function runActor({ customFetcher = null, customDnsLookup = null, customOsvFetcher = null, customOsvVulnFetcher = null } = {}) {
@@ -203,39 +228,56 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
 
     for (let idx = 0; idx < rawTargets.length; idx++) {
       const item = rawTargets[idx];
-      if (Date.now() - startedAt > MAX_RUN_MS) break;
+      const remainingMs = () => MAX_RUN_MS - (Date.now() - startedAt);
+      if (remainingMs() <= 0) break;
       if (!session.hasBudgetFor(1)) break;
 
       const productName = String(item?.productName || `Digital Product ${idx + 1}`).slice(0, 160);
       const rawDomain = String(item?.domain || '').trim();
       const hasLockfile = Boolean(item?.lockfileContent && String(item.lockfileContent).trim().length > 0);
       const lockfileName = String(item?.lockfileName || '');
-      const lockfileContent = String(item?.lockfileContent || '').slice(0, 500_000);
+      const lockfileContent = String(item?.lockfileContent || '').slice(0, 150_000);
 
       let normalizedOrigin = null;
       let domainFetchOk = false;
+      let domainUnreachable = false;
       let securityTxtValid = false;
       let securityTxtScore = 0;
       let targetBlocked = false;
       let domainFailureReason = null;
 
       if (rawDomain) {
-        if (rawDomain.length > 2048) {
+        if (rawDomain.length > 2048 || /\s/.test(rawDomain)) {
           targetBlocked = true;
           domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
         } else {
-          const candidateUrl = /^https?:\/\//i.test(rawDomain) ? rawDomain : `https://${rawDomain}`;
+          let origin = null;
           try {
-            const origin = new URL(candidateUrl).origin;
+            const candidateUrl = /^https?:\/\//i.test(rawDomain) ? rawDomain : `https://${rawDomain}`;
+            origin = new URL(candidateUrl).origin;
             normalizedOrigin = origin;
-            const wk = await safePublicFetch(`${origin}/.well-known/security.txt`, {
+          } catch {
+            targetBlocked = true;
+            domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
+          }
+
+          if (origin && !targetBlocked) {
+            const fetchOpts = (ms) => ({
               maxHops: 2,
               maxBytes: 128_000,
-              totalDeadlineMs: Math.min(8000, Math.max(500, MAX_RUN_MS - (Date.now() - startedAt))),
+              totalDeadlineMs: Math.min(ms, Math.max(500, remainingMs())),
               headers: { 'User-Agent': 'DynoNode-CRAGuard-Actor/1.0 (+https://craguard.dynonode.com)' },
               customFetcher,
               customDnsLookup
             });
+
+            let wk = { ok: false, status: 0, blocked: false, html: '' };
+            try {
+              wk = await safePublicFetch(`${origin}/.well-known/security.txt`, fetchOpts(8000));
+            } catch {
+              wk = { ok: false, status: 0, blocked: false, html: '' };
+            }
+
             if (wk.blocked) {
               targetBlocked = true;
               domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
@@ -245,26 +287,22 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
               securityTxtValid = sec.valid;
               securityTxtScore = sec.score;
             } else {
-              const rootRes = await safePublicFetch(origin, {
-                maxHops: 2,
-                maxBytes: 128_000,
-                totalDeadlineMs: Math.min(6000, Math.max(500, MAX_RUN_MS - (Date.now() - startedAt))),
-                headers: { 'User-Agent': 'DynoNode-CRAGuard-Actor/1.0 (+https://craguard.dynonode.com)' },
-                customFetcher,
-                customDnsLookup
-              });
+              let rootRes = { ok: false, status: 0, blocked: false, html: '' };
+              try {
+                rootRes = await safePublicFetch(origin, fetchOpts(6000));
+              } catch {
+                rootRes = { ok: false, status: 0, blocked: false, html: '' };
+              }
               if (rootRes.blocked) {
                 targetBlocked = true;
                 domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
               } else if (rootRes.ok && rootRes.status >= 200 && rootRes.status < 400) {
                 domainFetchOk = true;
               } else {
+                domainUnreachable = true;
                 domainFailureReason = rootRes.status ? 'HTTP_NON_2XX_UNBILLED' : 'UNREACHABLE_UNBILLED';
               }
             }
-          } catch {
-            domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
-            targetBlocked = true;
           }
         }
       }
@@ -322,20 +360,16 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
         }));
         try {
           for (let qIdx = 0; qIdx < queries.length; qIdx += 500) {
+            if (remainingMs() < 500) throw new Error('OSV_RUN_BUDGET_EXCEEDED');
             const chunk = queries.slice(qIdx, qIdx + 500);
             const osvJson = customOsvFetcher
               ? await customOsvFetcher({ queries: chunk })
-              : await fetch('https://api.osv.dev/v1/querybatch', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ queries: chunk }),
-                  signal: AbortSignal.timeout(8000)
-                }).then(async (r) => {
-                  if (!r.ok) throw new Error(`OSV_HTTP_${r.status}`);
-                  const txt = await r.text();
-                  if (txt.length > 2 * 1024 * 1024) throw new Error('OSV_TOO_LARGE');
-                  return JSON.parse(txt);
-                });
+              : await fetchJsonCapped(
+                  'https://api.osv.dev/v1/querybatch',
+                  { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ queries: chunk }) },
+                  2 * 1024 * 1024,
+                  Math.min(8000, remainingMs())
+                );
             osvCheckedCount += chunk.length;
             for (const resItem of (osvJson?.results || [])) {
               for (const v of (resItem?.vulns || [])) {
@@ -344,18 +378,17 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
               }
             }
           }
-          // Hydrate unique vuln IDs from /v1/vulns/{id} for real severity classification
           await Promise.all(Array.from(foundIds).map(async (id) => {
             try {
+              if (remainingMs() < 400) return;
               const detail = customOsvVulnFetcher
                 ? await customOsvVulnFetcher(id)
-                : await fetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`, {
-                    signal: AbortSignal.timeout(4000)
-                  }).then(async (r) => {
-                    if (!r.ok) return null;
-                    const t = await r.text();
-                    return t.length <= 512 * 1024 ? JSON.parse(t) : null;
-                  });
+                : await fetchJsonCapped(
+                    `https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`,
+                    {},
+                    512 * 1024,
+                    Math.min(4000, remainingMs())
+                  );
               if (detail && inferCriticality(detail) === 'critical') criticalVulns++;
             } catch {}
           }));
@@ -364,12 +397,11 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
         }
       }
 
-      // If lockfile-only audit failed its OSV lookup, do NOT bill the user for a false-clean CVE scan!
       if (osvStatus === 'failed' && !domainFetchOk) {
         unchargedFailures++;
         await session.pushData({
           productName,
-          domain: null,
+          domain: rawDomain || null,
           billed: false,
           craTier: classifyCraTier(item?.productCategory),
           readinessScore: 0,
@@ -395,7 +427,6 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
 
       unchargedFailures = 0;
 
-      // Persist genuine CycloneDX 1.6 BOM to KV Store when lockfile parsed
       let sbomKey = null;
       let sbomSerialNumber = null;
       if (parsed.components.length > 0) {
@@ -407,24 +438,29 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
 
       const gaps = [];
       if (!parsed.components.length) gaps.push('NO_SBOM_LOCKFILE_SUPPLIED');
+      if (parsed.components.length > 0 && osvStatus === 'skipped') gaps.push('OSV_SKIPPED');
       if (osvStatus === 'failed') gaps.push('OSV_LOOKUP_FAILED');
+      if (osvStatus === 'ok' && osvCheckedCount < parsed.components.length) gaps.push('OSV_PARTIAL_COVERAGE');
       if (criticalVulns > 0) gaps.push('CRITICAL_OSV_CVE_ART14_REVIEW');
-      if (normalizedOrigin && !securityTxtValid) gaps.push('INVALID_OR_MISSING_SECURITY_TXT');
+      if (normalizedOrigin && domainUnreachable) gaps.push('DOMAIN_UNREACHABLE');
+      else if (normalizedOrigin && !securityTxtValid) gaps.push('INVALID_OR_MISSING_SECURITY_TXT');
 
       let score = 100;
       if (!parsed.components.length) score -= 35;
+      if (parsed.components.length > 0 && osvStatus === 'skipped') score -= 15;
       if (osvStatus === 'failed') score -= 30;
+      if (osvStatus === 'ok' && osvCheckedCount < parsed.components.length) score -= 10;
       score -= Math.min(35, criticalVulns * 15 + Math.max(0, totalVulns - criticalVulns) * 3);
-      if (normalizedOrigin && !securityTxtValid) score -= 25;
+      if (normalizedOrigin && (domainUnreachable || !securityTxtValid)) score -= 25;
       score = Math.max(0, Math.min(100, score));
       const grade = score >= 90 ? 'A' : score >= 75 ? 'B' : score >= 55 ? 'C' : score >= 35 ? 'D' : 'F';
 
       const chargeRes = await session.charge('product-cra-audited', 1);
-      if (chargeRes.charged) {
+      if (chargeRes.charged || !chargeRes.eventChargeLimitReached) {
         await session.pushData({
           productName,
           domain: normalizedOrigin ? new URL(normalizedOrigin).hostname : null,
-          billed: !chargeRes.unbilledTestRun,
+          billed: Boolean(chargeRes.charged && !chargeRes.unbilledTestRun),
           craTier: classifyCraTier(item?.productCategory),
           readinessScore: score,
           grade,
