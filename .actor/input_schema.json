@@ -2,6 +2,7 @@
   "title": "EU Cyber Resilience Act (CRA) SBOM & security.txt Auditor Input",
   "type": "object",
   "schemaVersion": 1,
+  "additionalProperties": false,
   "properties": {
     "targets": {
       "title": "Digital Products to Audit (B2B Domains + Optional Lockfile Payloads)",
@@ -12,9 +13,14 @@
       "maxItems": 50,
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "productName": { "type": "string", "maxLength": 160 },
-          "domain": { "type": "string", "maxLength": 2048 },
+          "domain": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^(https?://)?([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(:\\d{2,5})?(/.*)?$"
+          },
           "productCategory": { "type": "string", "maxLength": 80 },
           "lockfileName": { "type": "string", "maxLength": 64 },
           "lockfileContent": { "type": "string", "maxLength": 150000 }
@@ -22,9 +28,9 @@
       },
       "prefill": [
         {
-          "productName": "DynoNode B2B SaaS",
+          "productName": "DynoNode B2B Software Client",
           "domain": "https://www.dynonode.com",
-          "productCategory": "saas"
+          "productCategory": "desktop software"
         }
       ]
     },
@@ -48,7 +54,7 @@
       "title": "Query Live OSV.dev Batch API",
       "type": "boolean",
       "default": true,
-      "description": "Whether to cross-check extracted package URLs against api.osv.dev/v1/querybatch."
+      "description": "Whether to cross-check extracted packages against api.osv.dev/v1/querybatch."
     }
   },
   "required": ["targets"]
