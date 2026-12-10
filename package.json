@@ -1,0 +1,14 @@
+{
+  "name": "cra-sbom-security-txt-auditor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/main.mjs",
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node tests/run_10_cases.mjs"
+  },
+  "dependencies": {
+    "apify": "^3.4.0"
+  }
+}
