@@ -1,0 +1,18 @@
+{
+  "actorSpecification": 1,
+  "name": "cra-sbom-security-txt-auditor",
+  "title": "EU Cyber Resilience Act (CRA) SBOM & security.txt Evidence Auditor",
+  "description": "Deterministic EU Cyber Resilience Act (Regulation (EU) 2024/2847) preparation auditor: parses 7 lockfile formats into CycloneDX 1.6 summary, cross-checks OSV.dev CVEs, audits RFC 9116 /.well-known/security.txt CVD posture, and classifies Annex III product tiers. Pay-per-event ($0.035/audit); $0 on SSRF/blocked/failed targets.",
+  "version": "1.0",
+  "minMemoryMbytes": 256,
+  "maxMemoryMbytes": 512,
+  "meta": {
+    "templateId": "js-crawlee-empty",
+    "generatedBy": "SuperOS-Apify-Factory"
+  },
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "dockerfile": "../Dockerfile"
+}
