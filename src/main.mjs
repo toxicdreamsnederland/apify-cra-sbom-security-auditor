@@ -8,7 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ACTOR_ROOT = path.resolve(__dirname, '..');
 
 const COVERAGE_NOTE =
-  'Deterministic EU Cyber Resilience Act (Verordening (EU) 2024/2847) technical preparation audit: persisted CycloneDX 1.6 SBOM, OSV.dev batch + top-15 /v1/vulns severity hydration, RFC 9116 security.txt check, and Annex III classification. Technical evidence only; not legal advice or CE certification.';
+  'Deterministic EU Cyber Resilience Act (Verordening (EU) 2024/2847) technical preparation audit across 6 lockfiles + go.mod manifest: persisted CycloneDX 1.6 SBOM, OSV.dev batch + top-15 /v1/vulns hydration, RFC 9116 security.txt check, and heuristic/indicative Annex III/IV tier classifier. Technical evidence only; not legal advice or CE certification.';
 
 const OSV_ECOSYSTEM_MAP = { npm: 'npm', pypi: 'PyPI', cargo: 'crates.io', golang: 'Go' };
 
@@ -54,9 +54,10 @@ export function parseLockfile(formatOrName, content) {
     const json = JSON.parse(text);
     if (json.packages && typeof json.packages === 'object') {
       for (const [pkgPath, meta] of Object.entries(json.packages)) {
-        if (!pkgPath || !meta?.version) continue;
+        if (!pkgPath || !meta?.version || meta.link === true) continue;
         const idx = pkgPath.lastIndexOf('node_modules/');
-        const name = idx >= 0 ? pkgPath.slice(idx + 13) : pkgPath;
+        if (idx < 0) continue; // skip workspace entries without node_modules/
+        const name = pkgPath.slice(idx + 13);
         if (name) raw.push({ name, version: meta.version, ecosystem: 'npm' });
       }
     } else if (json.dependencies && typeof json.dependencies === 'object') {
@@ -91,7 +92,6 @@ export function parseLockfile(formatOrName, content) {
     for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.split('#')[0].trim();
       if (!line || line.startsWith('-')) continue;
-      // Strict exact-pinned requirement parsing (== or ===) to avoid false OSV queries on >= bounds
       const m = line.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==)\s*([A-Za-z0-9._+-]+)/);
       if (m) raw.push({ name: m[1], version: m[2], ecosystem: 'pypi' });
     }
@@ -111,14 +111,15 @@ export function parseLockfile(formatOrName, content) {
       if (inReq && line === ')') { inReq = false; continue; }
       const req = line.startsWith('require ') ? line.slice(8).trim() : (inReq ? line : '');
       const m = req && req.match(/^([^\s]+)\s+(v?[0-9][^\s]*)/);
-      if (m) raw.push({ name: m[1], version: m[2], ecosystem: 'golang' });
+      if (m) raw.push({ name: m[1], version: m[2].replace(/^v(?=\d)/, ''), ecosystem: 'golang' });
     }
   }
 
   const seen = new Map();
   for (const item of raw) {
-    const key = `${item.ecosystem}:${item.name}@${item.version}`;
-    if (!seen.has(key)) seen.set(key, { ...item, purl: makePurl(item.ecosystem, item.name, item.version) });
+    const cleanVer = String(item.version).trim().replace(/^v(?=\d)/, '');
+    const key = `${item.ecosystem}:${item.name}@${cleanVer}`;
+    if (!seen.has(key)) seen.set(key, { ...item, version: cleanVer, purl: makePurl(item.ecosystem, item.name, cleanVer) });
   }
   return { format, components: Array.from(seen.values()) };
 }
@@ -171,7 +172,7 @@ export function analyzeSecurityTxt(text) {
 
 export function classifyCraTier(category = 'software') {
   const d = String(category || 'software').toLowerCase();
-  if (/\b(hsm|hardware security module|smart meter|smartcard)\b/.test(d)) return 'Critical (Annex IV)';
+  if (/\b(hsm|hardware security module|smart meter gateway|smartcard)\b/.test(d)) return 'Critical (Annex IV)';
   if (/\b(firewall|firewalls|ids|ips|hypervisor|container runtime)\b/.test(d)) return 'Important Class II (Annex III)';
   if (/\b(password manager|vpn|browser|operating system|siem|iam|router|modem|network switch)\b/.test(d)) return 'Important Class I (Annex III)';
   if (/\b(saas|pure cloud|remote data processing)\b/.test(d)) return 'Remote SaaS (Verify CRA Scope — Excluded Unless Integral to PDE)';
@@ -213,6 +214,43 @@ async function fetchJsonCapped(url, init, maxBytes, timeoutMs) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+function makeUnbilledRow({ productName, domain, craTier, lockfileFormat = 'none', componentCount = 0, osvCheckedCount = 0, osvStatus = 'skipped', hydratedVulnCount = 0, gap, error }) {
+  return {
+    productName,
+    domain,
+    billed: false,
+    craTier,
+    readinessScore: 0,
+    grade: 'F',
+    lockfileFormat,
+    componentCount,
+    osvCheckedCount,
+    osvStatus,
+    hydratedVulnCount,
+    totalVulns: 0,
+    criticalVulns: 0,
+    securityTxtValid: false,
+    securityTxtScore: 0,
+    sbomKey: null,
+    sbomSerialNumber: null,
+    gaps: [gap],
+    coverageNote: COVERAGE_NOTE,
+    error,
+    auditedAt: new Date().toISOString()
+  };
+}
+
+function normalizeHostnameOnly(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+    return u.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export async function runActor({ customFetcher = null, customDnsLookup = null, customOsvFetcher = null, customOsvVulnFetcher = null } = {}) {
   const session = await createActorSession(ACTOR_ROOT, { eventPriceUsd: 0.035 });
   const startedAt = Date.now();
@@ -224,24 +262,53 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
     const maxTargets = Math.min(50, Math.max(1, Number(input.maxTargets || 20)));
     const maxComponents = Math.min(5000, Math.max(1, Number(input.maxComponentsPerLockfile || 2500)));
     const checkOsvLive = input.checkOsvLive !== false;
-    const rawTargets = Array.isArray(input.targets) ? input.targets.slice(0, maxTargets) : [];
+    const allInputTargets = Array.isArray(input.targets) ? input.targets : [];
+    const rawTargets = allInputTargets.slice(0, maxTargets);
+    const overflowTargets = allInputTargets.slice(maxTargets, 50);
 
     let unchargedFailures = 0;
+    let stopReason = null;
 
     for (let idx = 0; idx < rawTargets.length; idx++) {
       const item = rawTargets[idx];
       const remainingMs = () => MAX_RUN_MS - (Date.now() - startedAt);
-      if (remainingMs() <= 0) break;
-      if (!session.hasBudgetFor(1)) break;
+      if (remainingMs() <= 0) {
+        stopReason = 'SKIPPED_RUN_DEADLINE';
+        for (let r = idx; r < rawTargets.length; r++) {
+          const remItem = rawTargets[r];
+          await session.pushData(makeUnbilledRow({
+            productName: String(remItem?.productName || `Digital Product ${r + 1}`).slice(0, 160),
+            domain: normalizeHostnameOnly(remItem?.domain),
+            craTier: classifyCraTier(remItem?.productCategory),
+            gap: 'SKIPPED_RUN_DEADLINE',
+            error: 'Run exceeded 180s wall-clock deadline; unbilled'
+          }));
+        }
+        break;
+      }
+      if (!session.hasBudgetFor(1)) {
+        stopReason = 'SKIPPED_BUDGET_LIMIT';
+        for (let r = idx; r < rawTargets.length; r++) {
+          const remItem = rawTargets[r];
+          await session.pushData(makeUnbilledRow({
+            productName: String(remItem?.productName || `Digital Product ${r + 1}`).slice(0, 160),
+            domain: normalizeHostnameOnly(remItem?.domain),
+            craTier: classifyCraTier(remItem?.productCategory),
+            gap: 'SKIPPED_BUDGET_LIMIT',
+            error: 'Run budget cap reached; unbilled'
+          }));
+        }
+        break;
+      }
 
       const productName = String(item?.productName || `Digital Product ${idx + 1}`).slice(0, 160);
       const rawDomain = String(item?.domain || '').trim();
+      const cleanDomainOut = normalizeHostnameOnly(rawDomain);
       const hasLockfile = Boolean(item?.lockfileContent && String(item.lockfileContent).trim().length > 0);
       const lockfileName = String(item?.lockfileName || '');
       const lockfileContent = String(item?.lockfileContent || '').slice(0, 150_000);
 
       let normalizedOrigin = null;
-      let normalizedHostname = null;
       let domainFetchOk = false;
       let domainUnreachable = false;
       let securityTxtValid = false;
@@ -250,63 +317,57 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
       let domainFailureReason = null;
 
       if (rawDomain) {
-        if (rawDomain.length > 2048 || /\s/.test(rawDomain)) {
+        if (rawDomain.length > 2048 || /\s/.test(rawDomain) || !cleanDomainOut) {
           targetBlocked = true;
           domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
         } else {
-          let origin = null;
+          const origin = new URL(/^https?:\/\//i.test(rawDomain) ? rawDomain : `https://${rawDomain}`).origin;
+          normalizedOrigin = origin;
+          const fetchOpts = (ms) => ({
+            maxHops: 2,
+            maxBytes: 128_000,
+            totalDeadlineMs: Math.min(ms, Math.max(500, remainingMs())),
+            headers: { 'User-Agent': 'DynoNode-CRAGuard-Actor/1.0 (+https://craguard.dynonode.com)' },
+            customFetcher,
+            customDnsLookup
+          });
+
+          let wk = { ok: false, status: 0, blocked: false, html: '', error: '' };
           try {
-            const candidateUrl = /^https?:\/\//i.test(rawDomain) ? rawDomain : `https://${rawDomain}`;
-            const parsedUrl = new URL(candidateUrl);
-            origin = parsedUrl.origin;
-            normalizedOrigin = origin;
-            normalizedHostname = parsedUrl.hostname.toLowerCase();
-          } catch {
-            targetBlocked = true;
-            domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
+            wk = await safePublicFetch(`${origin}/.well-known/security.txt`, fetchOpts(8000));
+          } catch (e) {
+            wk = { ok: false, status: 0, blocked: false, html: '', error: String(e.message || '') };
           }
 
-          if (origin && !targetBlocked) {
-            const fetchOpts = (ms) => ({
-              maxHops: 2,
-              maxBytes: 128_000,
-              totalDeadlineMs: Math.min(ms, Math.max(500, remainingMs())),
-              headers: { 'User-Agent': 'DynoNode-CRAGuard-Actor/1.0 (+https://craguard.dynonode.com)' },
-              customFetcher,
-              customDnsLookup
-            });
-
-            let wk = { ok: false, status: 0, blocked: false, html: '' };
+          if (wk.blocked) {
+            targetBlocked = true;
+            domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
+          } else if (/DNS_UNRESOLVED|ENOTFOUND|EAI_AGAIN/i.test(wk.error || '')) {
+            domainUnreachable = true;
+            domainFailureReason = 'DNS_UNRESOLVABLE_UNBILLED';
+          } else if (wk.ok && wk.status >= 200 && wk.status < 300) {
+            domainFetchOk = true;
+            const sec = analyzeSecurityTxt(wk.html);
+            securityTxtValid = sec.valid;
+            securityTxtScore = sec.score;
+          } else {
+            let rootRes = { ok: false, status: 0, blocked: false, html: '', error: '' };
             try {
-              wk = await safePublicFetch(`${origin}/.well-known/security.txt`, fetchOpts(8000));
-            } catch {
-              wk = { ok: false, status: 0, blocked: false, html: '' };
+              rootRes = await safePublicFetch(origin, fetchOpts(6000));
+            } catch (e) {
+              rootRes = { ok: false, status: 0, blocked: false, html: '', error: String(e.message || '') };
             }
-
-            if (wk.blocked) {
+            if (rootRes.blocked) {
               targetBlocked = true;
               domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
-            } else if (wk.ok && wk.status >= 200 && wk.status < 300) {
+            } else if (/DNS_UNRESOLVED|ENOTFOUND|EAI_AGAIN/i.test(rootRes.error || '')) {
+              domainUnreachable = true;
+              domainFailureReason = 'DNS_UNRESOLVABLE_UNBILLED';
+            } else if (rootRes.ok && rootRes.status >= 200 && rootRes.status < 400) {
               domainFetchOk = true;
-              const sec = analyzeSecurityTxt(wk.html);
-              securityTxtValid = sec.valid;
-              securityTxtScore = sec.score;
             } else {
-              let rootRes = { ok: false, status: 0, blocked: false, html: '' };
-              try {
-                rootRes = await safePublicFetch(origin, fetchOpts(6000));
-              } catch {
-                rootRes = { ok: false, status: 0, blocked: false, html: '' };
-              }
-              if (rootRes.blocked) {
-                targetBlocked = true;
-                domainFailureReason = 'INVALID_OR_SSRF_BLOCKED_TARGET';
-              } else if (rootRes.ok && rootRes.status >= 200 && rootRes.status < 400) {
-                domainFetchOk = true;
-              } else {
-                domainUnreachable = true;
-                domainFailureReason = rootRes.status ? 'HTTP_NON_2XX_UNBILLED' : 'UNREACHABLE_UNBILLED';
-              }
+              domainUnreachable = true;
+              domainFailureReason = rootRes.status ? 'HTTP_NON_2XX_UNBILLED' : 'UNREACHABLE_UNBILLED';
             }
           }
         }
@@ -322,38 +383,35 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
         }
       }
 
-      const cleanDomainOut = normalizedHostname;
       const auditable = !targetBlocked && (domainFetchOk || parsed.components.length > 0);
       if (!auditable) {
         unchargedFailures++;
-        await session.pushData({
+        await session.pushData(makeUnbilledRow({
           productName,
           domain: cleanDomainOut,
-          billed: false,
           craTier: classifyCraTier(item?.productCategory),
-          readinessScore: 0,
-          grade: 'F',
           lockfileFormat: parsed.format,
-          componentCount: 0,
-          osvCheckedCount: 0,
-          osvStatus: 'skipped',
-          hydratedVulnCount: 0,
-          totalVulns: 0,
-          criticalVulns: 0,
-          securityTxtValid: false,
-          securityTxtScore: 0,
-          sbomKey: null,
-          sbomSerialNumber: null,
-          gaps: [domainFailureReason || 'UNREACHABLE_UNBILLED'],
-          coverageNote: COVERAGE_NOTE,
-          error: domainFailureReason || 'Target unreachable / empty lockfile',
-          auditedAt: new Date().toISOString()
-        });
-        if (unchargedFailures >= MAX_UNCHARGED_FAILURES) break;
+          gap: domainFailureReason || 'UNREACHABLE_UNBILLED',
+          error: domainFailureReason || 'Target unreachable / empty lockfile'
+        }));
+        if (unchargedFailures >= MAX_UNCHARGED_FAILURES) {
+          stopReason = 'SKIPPED_FAILURE_BREAKER';
+          for (let r = idx + 1; r < rawTargets.length; r++) {
+            const remItem = rawTargets[r];
+            await session.pushData(makeUnbilledRow({
+              productName: String(remItem?.productName || `Digital Product ${r + 1}`).slice(0, 160),
+              domain: normalizeHostnameOnly(remItem?.domain),
+              craTier: classifyCraTier(remItem?.productCategory),
+              gap: 'SKIPPED_FAILURE_BREAKER',
+              error: 'Circuit breaker triggered after 4 consecutive unbilled failures'
+            }));
+          }
+          break;
+        }
         continue;
       }
 
-      // Live OSV querybatch (chunked up to 1000) + /v1/vulns/{id} top-15 severity hydration
+      // Live OSV querybatch + /v1/vulns/{id} top-15 severity hydration
       let osvStatus = parsed.components.length > 0 && checkOsvLive ? 'ok' : 'skipped';
       let osvCheckedCount = 0;
       let hydratedVulnCount = 0;
@@ -408,32 +466,24 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
         }
       }
 
-      if (osvStatus === 'failed' && !domainFetchOk) {
+      // Never charge $0.035 if an enabled OSV CVE check failed (even if domain succeeded)!
+      if (osvStatus === 'failed') {
         unchargedFailures++;
-        await session.pushData({
+        await session.pushData(makeUnbilledRow({
           productName,
           domain: cleanDomainOut,
-          billed: false,
           craTier: classifyCraTier(item?.productCategory),
-          readinessScore: 0,
-          grade: 'F',
           lockfileFormat: parsed.format,
           componentCount: parsed.components.length,
           osvCheckedCount,
           osvStatus: 'failed',
-          hydratedVulnCount: 0,
-          totalVulns: 0,
-          criticalVulns: 0,
-          securityTxtValid: false,
-          securityTxtScore: 0,
-          sbomKey: null,
-          sbomSerialNumber: null,
-          gaps: ['OSV_LOOKUP_FAILED'],
-          coverageNote: COVERAGE_NOTE,
-          error: 'OSV.dev vulnerability lookup failed; event not billed',
-          auditedAt: new Date().toISOString()
-        });
-        if (unchargedFailures >= MAX_UNCHARGED_FAILURES) break;
+          gap: 'OSV_LOOKUP_FAILED',
+          error: 'OSV.dev vulnerability lookup failed; event not billed'
+        }));
+        if (unchargedFailures >= MAX_UNCHARGED_FAILURES) {
+          stopReason = 'SKIPPED_FAILURE_BREAKER';
+          break;
+        }
         continue;
       }
 
@@ -448,23 +498,22 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
       const gaps = [];
       if (!parsed.components.length) gaps.push('NO_SBOM_LOCKFILE_SUPPLIED');
       if (parsed.components.length > 0 && osvStatus === 'skipped') gaps.push('OSV_SKIPPED');
-      if (osvStatus === 'failed') gaps.push('OSV_LOOKUP_FAILED');
       if (osvStatus === 'ok' && osvCheckedCount < parsed.components.length) gaps.push('OSV_PARTIAL_COVERAGE');
+      if (foundIds.size > 0 && hydratedVulnCount < foundIds.size) gaps.push('OSV_HYDRATION_PARTIAL');
       if (criticalVulns > 0) gaps.push('CRITICAL_OSV_CVE_DETECTED');
-      if (normalizedOrigin && domainUnreachable) gaps.push('DOMAIN_UNREACHABLE');
+      if (normalizedOrigin && domainUnreachable) gaps.push(domainFailureReason === 'DNS_UNRESOLVABLE_UNBILLED' ? 'DNS_UNRESOLVABLE_UNBILLED' : 'DOMAIN_UNREACHABLE');
       else if (normalizedOrigin && !securityTxtValid) gaps.push('INVALID_OR_MISSING_SECURITY_TXT');
 
       let score = 100;
       if (!parsed.components.length) score -= 35;
       if (parsed.components.length > 0 && osvStatus === 'skipped') score -= 15;
-      if (osvStatus === 'failed') score -= 30;
       if (osvStatus === 'ok' && osvCheckedCount < parsed.components.length) score -= 10;
+      if (foundIds.size > 0 && hydratedVulnCount < foundIds.size) score -= 5;
       score -= Math.min(35, criticalVulns * 15 + Math.max(0, totalVulns - criticalVulns) * 3);
       if (normalizedOrigin && (domainUnreachable || !securityTxtValid)) score -= 25;
       score = Math.max(0, Math.min(100, score));
       const grade = score >= 90 ? 'A' : score >= 75 ? 'B' : score >= 55 ? 'C' : score >= 35 ? 'D' : 'F';
 
-      // Charge FIRST, then persist BOM & push data only on confirmed charge (eliminating unpaid KV/result leaks)
       const chargeRes = await session.charge('product-cra-audited', 1);
       if (chargeRes.charged) {
         if (bomDoc && sbomKey) {
@@ -497,7 +546,18 @@ export async function runActor({ customFetcher = null, customDnsLookup = null, c
       if (chargeRes.eventChargeLimitReached) break;
     }
 
-    return await session.exit({ ok: true });
+    for (let o = 0; o < overflowTargets.length; o++) {
+      const ov = overflowTargets[o];
+      await session.pushData(makeUnbilledRow({
+        productName: String(ov?.productName || `Overflow Target ${o + 1}`).slice(0, 160),
+        domain: normalizeHostnameOnly(ov?.domain),
+        craTier: classifyCraTier(ov?.productCategory),
+        gap: 'SKIPPED_MAX_TARGETS',
+        error: `Skipped by maxTargets=${maxTargets} cap; unbilled`
+      }));
+    }
+
+    return await session.exit({ ok: true, stopReason });
   } catch (err) {
     return await session.exit({ failed: true, error: err.message });
   }
