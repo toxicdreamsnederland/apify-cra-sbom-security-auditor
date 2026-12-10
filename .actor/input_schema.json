@@ -1,0 +1,55 @@
+{
+  "title": "EU Cyber Resilience Act (CRA) SBOM & security.txt Auditor Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "targets": {
+      "title": "Digital Products to Audit (B2B Domains + Optional Lockfile Payloads)",
+      "type": "array",
+      "description": "List of B2B targets (domain/URL or lockfile snippets, max 50 targets per run). Zero PII collected.",
+      "editor": "json",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "properties": {
+          "productName": { "type": "string", "maxLength": 160 },
+          "domain": { "type": "string", "maxLength": 2048 },
+          "productCategory": { "type": "string", "maxLength": 80 },
+          "lockfileName": { "type": "string", "maxLength": 64 },
+          "lockfileContent": { "type": "string", "maxLength": 500000 }
+        }
+      },
+      "prefill": [
+        {
+          "productName": "DynoNode B2B SaaS",
+          "domain": "https://www.dynonode.com",
+          "productCategory": "saas"
+        }
+      ]
+    },
+    "maxTargets": {
+      "title": "Maximum Targets Cap",
+      "type": "integer",
+      "default": 20,
+      "minimum": 1,
+      "maximum": 50,
+      "description": "Hard ceiling on audited targets per run (bounded cap: 1..50)."
+    },
+    "maxComponentsPerLockfile": {
+      "title": "Maximum Components Per Lockfile",
+      "type": "integer",
+      "default": 2500,
+      "minimum": 1,
+      "maximum": 5000,
+      "description": "Hard ceiling on parsed components per product lockfile (bounded cap: 1..5000)."
+    },
+    "checkOsvLive": {
+      "title": "Query Live OSV.dev Batch API",
+      "type": "boolean",
+      "default": true,
+      "description": "Whether to cross-check extracted package URLs against api.osv.dev/v1/querybatch."
+    }
+  },
+  "required": ["targets"]
+}
